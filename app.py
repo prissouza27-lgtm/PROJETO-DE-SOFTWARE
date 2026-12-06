@@ -1,3 +1,6 @@
+import csv
+import io
+import math
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -58,11 +61,52 @@ def cadastrar_produto(nome, categoria, unidade, quantidade, minimo):
     if not nome:
         raise ValueError("Informe o nome do produto.")
     with conectar() as conn:
+        existente = conn.execute(
+            "SELECT id FROM produtos WHERE LOWER(TRIM(nome)) = LOWER(?)",
+            (nome,),
+        ).fetchone()
+        if existente:
+            raise ValueError("Este produto já está cadastrado.")
         conn.execute(
             "INSERT INTO produtos (nome, categoria, unidade, quantidade, minimo) "
             "VALUES (?, ?, ?, ?, ?)",
             (nome, categoria, unidade, quantidade, minimo),
         )
+
+
+def editar_produto(produto_id, nome, categoria, unidade, minimo):
+    nome = nome.strip()
+    if not nome:
+        raise ValueError("Informe o nome do produto.")
+    with conectar() as conn:
+        existente = conn.execute(
+            "SELECT id FROM produtos "
+            "WHERE LOWER(TRIM(nome)) = LOWER(?) AND id != ?",
+            (nome, produto_id),
+        ).fetchone()
+        if existente:
+            raise ValueError("Já existe outro produto com esse nome.")
+        resultado = conn.execute(
+            "UPDATE produtos SET nome = ?, categoria = ?, unidade = ?, minimo = ? "
+            "WHERE id = ?",
+            (nome, categoria, unidade, minimo, produto_id),
+        )
+        if resultado.rowcount == 0:
+            raise ValueError("Produto não encontrado.")
+
+
+def excluir_produto(produto_id):
+    with conectar() as conn:
+        produto = conn.execute(
+            "SELECT id FROM produtos WHERE id = ?", (produto_id,)
+        ).fetchone()
+        if produto is None:
+            raise ValueError("Produto não encontrado.")
+        conn.execute("DELETE FROM consumos WHERE produto_id = ?", (produto_id,))
+        conn.execute(
+            "DELETE FROM movimentacoes WHERE produto_id = ?", (produto_id,)
+        )
+        conn.execute("DELETE FROM produtos WHERE id = ?", (produto_id,))
 
 
 def entrada_estoque(produto_id, quantidade):
@@ -81,7 +125,7 @@ def entrada_estoque(produto_id, quantidade):
 
 
 def registrar_consumo(produto_id, quantidade, criancas):
-    if quantidade <= 0:
+    if not math.isfinite(quantidade) or quantidade <= 0:
         raise ValueError("Informe uma quantidade maior que zero.")
     if criancas <= 0:
         raise ValueError("Informe o número de crianças atendidas.")
@@ -177,6 +221,7 @@ pagina = st.sidebar.radio(
     [
         "Visão geral",
         "Cadastrar produto",
+        "Gerenciar produtos",
         "Entrada de estoque",
         "Registrar consumo",
         "Histórico",
@@ -202,8 +247,16 @@ if pagina == "Visão geral":
         elif dias is not None and dias <= DIAS_ALERTA:
             motivo = "previsão de acabar em " + str(round(dias, 1)) + " dia(s)"
         if motivo:
-            alertas.append(p["nome"] + ": " + motivo + " (restam "
-                           + texto_qtd(p["quantidade"], p["unidade"]) + ")")
+            alertas.append(
+                {
+                    "nome": p["nome"],
+                    "categoria": p["categoria"],
+                    "unidade": p["unidade"],
+                    "quantidade": p["quantidade"],
+                    "minimo": p["minimo"],
+                    "motivo": motivo,
+                }
+            )
 
         tabela.append(
             {
@@ -222,17 +275,56 @@ if pagina == "Visão geral":
             }
         )
 
-    col1, col2 = st.columns(2)
-    col1.metric("Produtos cadastrados", len(produtos))
-    col2.metric("Produtos para repor", len(alertas))
-
     st.subheader("Alertas de reposição")
     if alertas:
         st.warning("Existem produtos que precisam de reposição.")
-        for texto in alertas:
-            st.error(texto)
+        for alerta in alertas:
+            st.error(
+                alerta["nome"]
+                + ": "
+                + alerta["motivo"]
+                + " (restam "
+                + texto_qtd(alerta["quantidade"], alerta["unidade"])
+                + ")"
+            )
     else:
         st.success("Nenhum produto precisa de reposição.")
+
+    st.subheader("Lista de reposição")
+    if not alertas:
+        st.info("A lista de reposição está vazia.")
+    csv_saida = io.StringIO(newline="")
+    campos_csv = [
+        "Nome",
+        "Categoria",
+        "Unidade",
+        "Quantidade atual",
+        "Estoque mínimo",
+        "Motivo do alerta",
+    ]
+    escritor = csv.DictWriter(csv_saida, fieldnames=campos_csv, delimiter=";")
+    escritor.writeheader()
+    for alerta in alertas:
+        escritor.writerow(
+            {
+                "Nome": alerta["nome"],
+                "Categoria": alerta["categoria"],
+                "Unidade": alerta["unidade"],
+                "Quantidade atual": alerta["quantidade"],
+                "Estoque mínimo": alerta["minimo"],
+                "Motivo do alerta": alerta["motivo"],
+            }
+        )
+    st.download_button(
+        "Baixar lista de reposição",
+        data=csv_saida.getvalue().encode("utf-8-sig"),
+        file_name="lista_reposicao.csv",
+        mime="text/csv; charset=utf-8",
+    )
+
+    col1, col2 = st.columns(2)
+    col1.metric("Produtos cadastrados", len(produtos))
+    col2.metric("Produtos para repor", len(alertas))
 
     st.subheader("Estoque atual e previsão")
     st.table(tabela)
@@ -259,6 +351,69 @@ elif pagina == "Cadastrar produto":
             st.error("Este produto já está cadastrado.")
         except ValueError as erro:
             st.error(str(erro))
+
+elif pagina == "Gerenciar produtos":
+    st.header("Gerenciar produtos")
+    if not produtos:
+        st.info("Cadastre um produto antes de gerenciá-lo.")
+    else:
+        produtos_por_id = {p["id"]: p for p in produtos}
+        produto_id = st.selectbox(
+            "Produto",
+            options=list(produtos_por_id),
+            format_func=lambda item_id: produtos_por_id[item_id]["nome"],
+        )
+        produto = produtos_por_id[produto_id]
+
+        st.subheader("Editar produto")
+        with st.form("form_editar_produto"):
+            nome = st.text_input("Nome do produto", value=produto["nome"])
+            categorias = ["Alimentos", "Higiene", "Limpeza", "Outros"]
+            if produto["categoria"] not in categorias:
+                categorias.insert(0, produto["categoria"])
+            categoria = st.selectbox(
+                "Categoria",
+                categorias,
+                index=categorias.index(produto["categoria"]),
+            )
+            unidades = ["kg", "un", "L", "pacote", "caixa", "g", "mL"]
+            if produto["unidade"] not in unidades:
+                unidades.insert(0, produto["unidade"])
+            unidade = st.selectbox(
+                "Unidade", unidades, index=unidades.index(produto["unidade"])
+            )
+            minimo = st.number_input(
+                "Estoque mínimo", min_value=0.0, value=float(produto["minimo"]), step=1.0
+            )
+            salvar_edicao = st.form_submit_button("Salvar alterações")
+
+        if salvar_edicao:
+            try:
+                editar_produto(produto_id, nome, categoria, unidade, minimo)
+                st.success("Produto atualizado com sucesso.")
+            except sqlite3.IntegrityError:
+                st.error("Já existe um produto com esse nome.")
+            except ValueError as erro:
+                st.error(str(erro))
+
+        st.subheader("Excluir produto")
+        st.warning(
+            "A exclusão também apagará o histórico de consumo e movimentações "
+            "deste produto."
+        )
+        confirmar_exclusao = st.checkbox(
+            "Confirmo que desejo excluir este produto e seu histórico."
+        )
+        if st.button("Excluir produto"):
+            if not confirmar_exclusao:
+                st.error("Confirme a exclusão antes de continuar.")
+            else:
+                try:
+                    excluir_produto(produto_id)
+                    st.success("Produto e histórico associados foram excluídos.")
+                    st.rerun()
+                except ValueError as erro:
+                    st.error(str(erro))
 
 elif pagina == "Entrada de estoque":
     st.header("Entrada de estoque")
@@ -289,12 +444,34 @@ elif pagina == "Registrar consumo":
             opcoes[p["nome"] + " (" + texto_qtd(p["quantidade"], p["unidade"]) + ")"] = p["id"]
         with st.form("form_consumo"):
             escolhido = st.selectbox("Produto consumido", list(opcoes.keys()))
-            quantidade = st.number_input("Quantidade consumida", min_value=0.01, step=1.0)
-            criancas = st.number_input("Crianças atendidas", min_value=1, step=1)
+            quantidade = st.text_input("Quantidade consumida")
+            criancas = st.text_input("Crianças atendidas")
             registrar = st.form_submit_button("Registrar consumo")
         if registrar:
             try:
-                registrar_consumo(opcoes[escolhido], quantidade, int(criancas))
+                if not quantidade.strip():
+                    raise ValueError("Informe a quantidade consumida.")
+                try:
+                    quantidade_numero = float(quantidade.strip().replace(",", "."))
+                except ValueError as erro:
+                    raise ValueError(
+                        "Informe uma quantidade numérica válida."
+                    ) from erro
+                if not criancas.strip():
+                    raise ValueError("Informe o número de crianças atendidas.")
+                try:
+                    criancas_numero = int(criancas.strip())
+                except ValueError as erro:
+                    raise ValueError(
+                        "Informe um número inteiro válido de crianças."
+                    ) from erro
+                if criancas_numero <= 0:
+                    raise ValueError(
+                        "O número de crianças atendidas deve ser positivo."
+                    )
+                registrar_consumo(
+                    opcoes[escolhido], quantidade_numero, criancas_numero
+                )
                 st.success("Consumo registrado e estoque atualizado!")
             except ValueError as erro:
                 st.error(str(erro))
